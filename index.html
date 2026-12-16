@@ -274,12 +274,9 @@
             <input type="date" id="newMemberCustomDate" onchange="syncLiveMemberWaButton()" class="hidden mt-2 w-full px-3 py-2 rounded-xl border border-slate-300 text-xs" />
           </div>
           <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Key / PIN Izin Member</label>
+            <label class="block text-xs font-bold text-slate-700 mb-1">Key aktivasi satu kali (dibuat saat kirim)</label>
             <div class="flex gap-1.5">
-              <input type="text" id="newMemberPin" oninput="syncLiveMemberWaButton()" maxlength="12" class="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm font-mono font-bold uppercase text-indigo-700 bg-indigo-50/50" />
-              <button type="button" onclick="generateRandomPinField(); syncLiveMemberWaButton();" class="px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700" title="Acak PIN">
-                <i class="fa-solid fa-arrows-rotate"></i>
-              </button>
+              <input type="text" id="newMemberPin" readonly placeholder="Dibuat otomatis oleh server" class="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm font-mono font-bold uppercase text-indigo-700 bg-indigo-50/50" />
             </div>
           </div>
         </div>
@@ -1022,11 +1019,14 @@
       OWNER_SESSION: 'ienu_pos_owner_logged_in',
       OWNER_BASE_URL: 'ienu_pos_owner_base_url',
       MEMBERS_LIST: 'ienu_pos_members_db',
-      ACTIVE_MEMBER_SESSION: 'ienu_pos_active_member_session'
+      ACTIVE_MEMBER_SESSION: 'ienu_pos_active_member_session',
+      ACCESS_API_URL: 'ienu_pos_access_api_url',
+      DEVICE_ID: 'ienu_pos_device_id'
     };
 
     let currentMemberContext = null;
     let memberData = null;
+    let memberSessionCheckTimer = null;
     let salePriceMode = 'grosir';
     let selectedCategory = 'Semua';
     let cart = [];
@@ -1036,7 +1036,7 @@
     let selectedCalendarDateStr = getTodayISO();
     let lastReceiptData = null;
     let currentBillPhotoBase64 = '';
-    let draftMemberId = 'MBR-' + Math.floor(1000 + Math.random() * 9000);
+    let draftMemberId = 'MBR-' + crypto.randomUUID();
 
     /* ========================================================================
        UTILITAS UMUM
@@ -1131,22 +1131,7 @@
         localStorage.setItem(STORAGE_KEYS.OWNER_PIN, '123456');
       }
       if (!localStorage.getItem(STORAGE_KEYS.MEMBERS_LIST)) {
-        const expDemo = new Date();
-        expDemo.setDate(expDemo.getDate() + 30);
-        const demoMembers = [
-          {
-            id: 'MBR-1001',
-            ownerName: 'Member Contoh',
-            storeName: '',
-            wa: '081200000000',
-            pin: 'GROSIR88',
-            createdAt: getTodayISO(),
-            expiryDate: expDemo.toISOString().split('T')[0],
-            status: 'active',
-            activatedByMember: false
-          }
-        ];
-        localStorage.setItem(STORAGE_KEYS.MEMBERS_LIST, JSON.stringify(demoMembers));
+        localStorage.setItem(STORAGE_KEYS.MEMBERS_LIST, JSON.stringify([]));
       }
     }
 
@@ -1178,33 +1163,59 @@
       localStorage.setItem(STORAGE_KEYS.MEMBERS_LIST, JSON.stringify(list));
     }
 
-    function encodeMemberToken(memberObj) {
-      const payload = {
-        id: memberObj.id,
-        pin: memberObj.pin,
-        exp: memberObj.expiryDate,
-        st: memberObj.status,
-        own: memberObj.ownerName
-      };
-      return btoa(encodeURIComponent(JSON.stringify(payload)));
-    }
-
-    function decodeMemberToken(tokenStr) {
-      try {
-        return JSON.parse(decodeURIComponent(atob(tokenStr)));
-      } catch {
-        return null;
+    function getDeviceId() {
+      let id = localStorage.getItem(STORAGE_KEYS.DEVICE_ID);
+      if (!id) {
+        const bytes = crypto.getRandomValues(new Uint8Array(32));
+        id = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+        localStorage.setItem(STORAGE_KEYS.DEVICE_ID, id);
       }
+      return id;
     }
 
-    function generateMemberShareLink(memberObj) {
-      const baseUrl = getOwnerEffectiveBaseUrl();
-      const token = encodeMemberToken(memberObj);
-      return `${baseUrl}?mode=member&member=${encodeURIComponent(memberObj.id)}&token=${encodeURIComponent(token)}`;
+    async function accessApi(path, body = null, ownerOnly = false) {
+      let apiUrl = (localStorage.getItem(STORAGE_KEYS.ACCESS_API_URL) || '').trim().replace(/\/+$/, '');
+      if (!apiUrl) {
+        const enteredUrl = prompt('Masukkan URL Cloudflare Worker yang sudah di-deploy:');
+        if (!enteredUrl) throw new Error('URL backend belum diatur.');
+        apiUrl = enteredUrl.trim().replace(/\/+$/, '');
+        if (!/^https:\/\/(?:[a-z0-9-]+\.)+workers\.dev$/i.test(apiUrl)) {
+          throw new Error('URL Worker harus berformat https://nama-worker.username.workers.dev.');
+        }
+        localStorage.setItem(STORAGE_KEYS.ACCESS_API_URL, apiUrl);
+      }
+      const headers = { 'Content-Type': 'application/json' };
+      if (ownerOnly) {
+        let ownerToken = sessionStorage.getItem('ienu_pos_owner_token');
+        if (!ownerToken) {
+          const password = prompt('Masukkan kata sandi Owner untuk backend aktivasi:');
+          if (!password) throw new Error('Kata sandi Owner tidak diisi.');
+          const loginResponse = await fetch(`${apiUrl}/api/owner/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password })
+          });
+          const loginResult = await loginResponse.json().catch(() => ({}));
+          if (!loginResponse.ok) throw new Error(loginResult.error || 'Login Owner gagal.');
+          ownerToken = loginResult.accessToken;
+          sessionStorage.setItem('ienu_pos_owner_token', ownerToken);
+        }
+        headers.Authorization = `Bearer ${ownerToken}`;
+      }
+      const response = await fetch(`${apiUrl}${path}`, {
+        method: body === null ? 'GET' : 'POST',
+        headers,
+        ...(body === null ? {} : { body: JSON.stringify(body) })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (response.status === 401 && ownerOnly) sessionStorage.removeItem('ienu_pos_owner_token');
+        throw new Error(result.error || `Backend mengembalikan HTTP ${response.status}.`);
+      }
+      return { ...result, apiUrl };
     }
 
-    function buildMemberInviteMessage(memberObj) {
-      const link = generateMemberShareLink(memberObj);
+    function buildMemberInviteMessage(memberObj, link, activationCode) {
       return [
         `Halo *${memberObj.ownerName || 'Mitra Member'}*,`,
         ``,
@@ -1212,13 +1223,13 @@
         `🔗 *Link Aplikasi:*`,
         `${link}`,
         ``,
-        `🔑 *Key / PIN Izin Aktivasi:* *${memberObj.pin}*`,
+        `🔑 *Key aktivasi satu kali:* *${activationCode}*`,
         `📅 *Masa Aktif s/d:* ${formatDateID(memberObj.expiryDate)}`,
         ``,
         `📌 *Cara Aktivasi:*`,
         `1. Buka link di atas melalui browser HP Anda`,
         `2. Isi *Nama Toko* Anda`,
-        `3. Masukkan *Key / PIN Aktivasi* di atas`,
+        `3. Masukkan *Key aktivasi satu kali* di atas`,
         ``,
         `Salam sukses,`,
         `*${OWNER_NAME}* (Owner Induk - ${OWNER_WA_DISPLAY})`
@@ -1233,29 +1244,56 @@
       });
     }
 
-    function bootstrapApp() {
+    async function bootstrapApp() {
       document.querySelectorAll('.year-now').forEach(el => el.textContent = new Date().getFullYear());
       initOwnerDatabase();
 
       const params = new URLSearchParams(window.location.search);
       const mode = params.get('mode');
       const memberId = params.get('member') || params.get('id');
-      const token = params.get('token');
+      const inviteToken = params.get('invite');
+      const apiUrl = params.get('api');
 
-      if (mode === 'member' && memberId) {
-        handleMemberLinkEntry(memberId, token, params);
+      if (apiUrl) {
+        try {
+          const normalizedApiUrl = apiUrl.trim().replace(/\/+$/, '');
+          if (/^https:\/\/(?:[a-z0-9-]+\.)+workers\.dev$/i.test(normalizedApiUrl)) {
+            localStorage.setItem(STORAGE_KEYS.ACCESS_API_URL, normalizedApiUrl);
+          }
+        } catch (error) {
+          console.error('Unable to store access API URL', error);
+        }
+      }
+
+      if (mode === 'member' && inviteToken) {
+        await handleSecureMemberLink(inviteToken, memberId);
         return;
       }
 
       const savedMemberSession = JSON.parse(localStorage.getItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION) || 'null');
       if (savedMemberSession && mode !== 'owner') {
-        if (savedMemberSession.expiryDate >= getTodayISO() && savedMemberSession.status === 'active') {
-          launchMemberApp(savedMemberSession);
-          return;
+        if (savedMemberSession.sessionToken && savedMemberSession.deviceId) {
+          try {
+            const result = await accessApi('/api/session', {
+              sessionToken: savedMemberSession.sessionToken,
+              deviceId: savedMemberSession.deviceId
+            });
+            const validSession = { ...savedMemberSession, ...result.member };
+            localStorage.setItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION, JSON.stringify(validSession));
+            launchMemberApp(validSession);
+            return;
+          } catch (error) {
+            localStorage.removeItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION);
+            showToast('Sesi perangkat tidak berlaku lagi. Minta Owner menerbitkan undangan baru.', 'warning');
+          }
         } else {
-          showMemberActivationGate(savedMemberSession, true);
-          return;
+          localStorage.removeItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION);
+          showToast('Sesi lama tidak terikat ke perangkat. Minta Owner menerbitkan undangan baru.', 'warning');
         }
+      }
+
+      if (mode === 'member' && memberId) {
+        showToast('Link aktivasi lama tidak aman dan sudah tidak didukung. Minta undangan sekali pakai yang baru.', 'error');
       }
 
       if (localStorage.getItem(STORAGE_KEYS.OWNER_SESSION) === 'true') {
@@ -1270,41 +1308,34 @@
       if (mode === 'owner') switchPortalTab('owner');
     }
 
-    /* ========================================================================
-       GERBANG AKTIVASI MEMBER (SAAT LINK DIBAGIKAN OWNER)
-    ======================================================================== */
-    function handleMemberLinkEntry(memberId, token, params) {
-      const localList = getMembersList();
-      let memberObj = localList.find(m => m.id === memberId);
-      const decoded = token ? decodeMemberToken(token) : null;
-
-      if (!memberObj) {
-        memberObj = {
-          id: memberId,
-          ownerName: (decoded && decoded.own) || 'Member',
-          storeName: '',
-          pin: (decoded && decoded.pin) || params.get('key') || '',
-          expiryDate: (decoded && decoded.exp) || params.get('exp') || getTodayISO(),
-          status: (decoded && decoded.st) || 'active',
-          activatedByMember: false
-        };
-      } else if (decoded) {
-        memberObj.expiryDate = decoded.exp;
-        memberObj.pin = decoded.pin;
-        memberObj.status = decoded.st;
+    async function handleSecureMemberLink(token, memberId) {
+      try {
+        const savedSession = JSON.parse(localStorage.getItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION) || 'null');
+        if (savedSession && savedSession.id === memberId && savedSession.sessionToken && savedSession.deviceId) {
+          try {
+            const result = await accessApi('/api/session', {
+              sessionToken: savedSession.sessionToken,
+              deviceId: savedSession.deviceId
+            });
+            const validSession = { ...savedSession, ...result.member };
+            localStorage.setItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION, JSON.stringify(validSession));
+            launchMemberApp(validSession);
+            return;
+          } catch (error) {
+            console.warn('Saved member session rejected; checking invite instead.', error);
+            localStorage.removeItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION);
+          }
+        }
+        const member = await accessApi(`/api/invites?token=${encodeURIComponent(token)}`);
+        member.inviteToken = token;
+        showMemberActivationGate(member, false);
+      } catch (error) {
+        hideAllMainViews();
+        const portal = document.getElementById('portalView');
+        portal.classList.remove('hidden');
+        portal.classList.add('flex');
+        showToast('Undangan sudah digunakan, kedaluwarsa, atau tidak valid. Minta link baru ke Owner.', 'error');
       }
-
-      const existingSession = JSON.parse(localStorage.getItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION) || 'null');
-      const isExpired = memberObj.expiryDate < getTodayISO() || memberObj.status !== 'active';
-
-      if (existingSession && existingSession.id === memberObj.id && existingSession.activatedByMember && !isExpired) {
-        existingSession.expiryDate = memberObj.expiryDate;
-        localStorage.setItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION, JSON.stringify(existingSession));
-        launchMemberApp(existingSession);
-        return;
-      }
-
-      showMemberActivationGate(memberObj, isExpired);
     }
 
     function showMemberActivationGate(memberObj, isExpired = false) {
@@ -1345,7 +1376,7 @@
       document.getElementById('gateRequestWaAnchor').href = buildWhatsAppWebUrl(OWNER_WA_NUMBER, msg);
     }
 
-    function verifyMemberActivation() {
+    async function verifyMemberActivation() {
       if (!currentMemberContext) return;
       const storeName = document.getElementById('gateStoreNameInput').value.trim();
       const inputPin = document.getElementById('gatePinInput').value.trim().toUpperCase();
@@ -1361,30 +1392,27 @@
         return;
       }
 
-      if (currentMemberContext.expiryDate < getTodayISO() || currentMemberContext.status !== 'active') {
-        showToast('Masa aktif habis / dinonaktifkan. Hubungi Owner Nugroho (081219889052).', 'error');
-        return;
+      try {
+        const deviceId = getDeviceId();
+        const result = await accessApi('/api/activate', {
+          token: currentMemberContext.inviteToken,
+          activationCode: inputPin,
+          deviceId,
+          storeName
+        });
+        currentMemberContext = {
+          ...result.member,
+          inviteToken: undefined,
+          sessionToken: result.sessionToken,
+          deviceId,
+          activatedByMember: true
+        };
+        localStorage.setItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION, JSON.stringify(currentMemberContext));
+        showToast(`Selamat datang, ${storeName}! Perangkat ini berhasil diaktifkan.`, 'success');
+        launchMemberApp(currentMemberContext);
+      } catch (error) {
+        showToast('Aktivasi ditolak: ' + error.message, 'error');
       }
-
-      if (inputPin !== String(currentMemberContext.pin).toUpperCase()) {
-        showToast('Key / PIN Aktivasi salah! Silakan minta izin PIN ke Owner.', 'error');
-        return;
-      }
-
-      currentMemberContext.storeName = storeName;
-      currentMemberContext.activatedByMember = true;
-
-      const list = getMembersList();
-      const idx = list.findIndex(m => m.id === currentMemberContext.id);
-      if (idx !== -1) {
-        list[idx].storeName = storeName;
-        list[idx].activatedByMember = true;
-        saveMembersList(list);
-      }
-
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION, JSON.stringify(currentMemberContext));
-      showToast(`Selamat datang, ${storeName}! Aplikasi berhasil diaktifkan.`, 'success');
-      launchMemberApp(currentMemberContext);
     }
 
     /* ========================================================================
@@ -1416,30 +1444,7 @@
     }
 
     function loginMemberFromPortal() {
-      const storeName = document.getElementById('portalStoreName').value.trim();
-      const pin = document.getElementById('portalMemberPin').value.trim().toUpperCase();
-
-      if (!storeName || !pin) {
-        showToast('Isi Nama Toko dan PIN Aktivasi dari Owner!', 'warning');
-        return;
-      }
-
-      const list = getMembersList();
-      const found = list.find(m => String(m.pin).toUpperCase() === pin);
-      if (!found) {
-        showToast('PIN tidak ditemukan. Buka link dari WA Owner atau minta PIN ke 081219889052.', 'error');
-        return;
-      }
-      if (found.expiryDate < getTodayISO() || found.status !== 'active') {
-        showToast('Lisensi member sudah expired / nonaktif.', 'error');
-        return;
-      }
-
-      found.storeName = storeName;
-      found.activatedByMember = true;
-      saveMembersList(list);
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION, JSON.stringify(found));
-      launchMemberApp(found);
+      showToast('PIN saja tidak cukup. Gunakan link aktivasi sekali pakai yang baru dari Owner.', 'warning');
     }
 
     function loginOwner() {
@@ -1477,12 +1482,8 @@
     }
 
     function generateRandomPinField() {
-      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      let pin = 'POS-';
-      for (let i = 0; i < 4; i++) {
-        pin += chars.charAt(Math.floor(Math.random() * chars.length));
-      }
-      document.getElementById('newMemberPin').value = pin;
+      document.getElementById('newMemberPin').value = '';
+      document.getElementById('newMemberPin').placeholder = 'Dibuat otomatis saat undangan dikirim';
     }
 
     function toggleCustomExpiryInput() {
@@ -1499,7 +1500,7 @@
       const ownerName = document.getElementById('newMemberOwnerName').value.trim() || 'Calon Member';
       const rawWa = document.getElementById('newMemberWa').value.trim();
       const durationVal = document.getElementById('newMemberDuration').value;
-      const pin = (document.getElementById('newMemberPin').value.trim() || 'POS-8888').toUpperCase();
+      const pin = document.getElementById('newMemberPin').value.trim().toUpperCase();
 
       let expiryDate = getTodayISO();
       if (durationVal === 'custom') {
@@ -1523,49 +1524,38 @@
       };
     }
 
-    // Fungsi ini berjalan setiap kali Owner mengetik nomor WA / nama / durasi
-    // Sehingga <a href="https://api.whatsapp.com/send?phone=..."> selalu terisi link ASLI sebelum diklik!
     function syncLiveMemberWaButton() {
       const draft = getDraftMemberObject();
       const phone62 = normalizeWaPhone(draft.wa);
-      const shareLink = generateMemberShareLink(draft);
-      const message = buildMemberInviteMessage(draft);
-
-      const webAnchor = document.getElementById('directSendWaAnchor');
-      const appAnchor = document.getElementById('directAppSchemeAnchor');
       const previewLabel = document.getElementById('liveWaPreviewLabel');
       const linkText = document.getElementById('liveGeneratedLinkText');
-
-      linkText.textContent = shareLink;
-
-      if (phone62.length >= 9) {
-        webAnchor.href = buildWhatsAppWebUrl(phone62, message);
-        appAnchor.href = buildWhatsAppAppUrl(phone62, message);
-        previewLabel.innerHTML = `Siap dikirim ke WA: <span class="underline font-mono">+${phone62}</span> (${draft.ownerName}) &bull; PIN: <span class="font-mono bg-emerald-200/70 px-1.5 rounded">${draft.pin}</span>`;
-      } else {
-        webAnchor.href = buildWhatsAppWebUrl(OWNER_WA_NUMBER, message);
-        appAnchor.href = buildWhatsAppAppUrl(OWNER_WA_NUMBER, message);
-        previewLabel.textContent = 'Ketik Nomor WA Member di atas untuk menyiapkan link otomatis...';
-      }
+      linkText.textContent = 'Link sekali pakai dibuat saat undangan dikirim.';
+      previewLabel.textContent = phone62.length >= 9
+        ? `Undangan sekali pakai siap dikirim ke +${phone62} (${draft.ownerName}). Key dibuat oleh server.`
+        : 'Ketik nomor WhatsApp Member untuk menyiapkan undangan sekali pakai.';
     }
 
     // Ketika tombol <a href="https://api.whatsapp.com/send?..."> diklik:
     // 1. Simpan member ke tabel Owner
     // 2. Return true agar browser menavigasi tautan <a> secara native tanpa blokir pop-up!
-    function handleDirectWaLinkClick(e) {
+    async function handleDirectWaLinkClick(e) {
+      e.preventDefault();
       const rawWa = document.getElementById('newMemberWa').value.trim();
       const phone62 = normalizeWaPhone(rawWa);
       if (phone62.length < 9) {
-        e.preventDefault();
         showToast('Isi Nomor WhatsApp Member terlebih dahulu (minimal 10 digit)!', 'warning');
         document.getElementById('newMemberWa').focus();
         return false;
       }
 
-      syncLiveMemberWaButton();
-      persistDraftMemberToDatabase();
-      // Jangan panggil e.preventDefault() agar browser langsung membuka href WhatsApp!
-      return true;
+      const popup = window.open('about:blank', '_blank');
+      try {
+        await issueMemberInvite(getDraftMemberObject(), 'whatsapp', popup);
+      } catch (error) {
+        if (popup) popup.close();
+        showToast('Undangan gagal dibuat: ' + error.message, 'error');
+      }
+      return false;
     }
 
     function saveNewMemberOnly() {
@@ -1579,19 +1569,25 @@
       showToast('Member berhasil disimpan ke tabel Owner!', 'success');
     }
 
-    function persistDraftMemberToDatabase() {
-      const newMember = getDraftMemberObject();
-      const list = getMembersList();
-      list.unshift(newMember);
-      saveMembersList(list);
+    function persistDraftMemberToDatabase(newMember = getDraftMemberObject()) {
+      upsertMemberRecord(newMember);
 
       // Siapkan ID & PIN baru untuk input berikutnya
-      draftMemberId = 'MBR-' + Math.floor(1000 + Math.random() * 9000);
+      draftMemberId = 'MBR-' + crypto.randomUUID();
       document.getElementById('newMemberOwnerName').value = '';
       document.getElementById('newMemberWa').value = '';
       generateRandomPinField();
       renderOwnerMemberTable();
       setTimeout(syncLiveMemberWaButton, 150);
+    }
+
+    function upsertMemberRecord(newMember) {
+      const list = getMembersList();
+      const existing = list.findIndex(member => member.id === newMember.id);
+      if (existing >= 0) list[existing] = newMember;
+      else list.unshift(newMember);
+      saveMembersList(list);
+      renderOwnerMemberTable();
     }
 
     function renderOwnerMemberTable() {
@@ -1631,9 +1627,6 @@
           ? `<span class="font-bold text-indigo-700"><i class="fa-solid fa-store mr-1"></i>${m.storeName}</span>`
           : `<span class="italic text-slate-400">Belum diisi member</span>`;
 
-        const phone62 = normalizeWaPhone(m.wa);
-        const waDirectHref = buildWhatsAppWebUrl(phone62, buildMemberInviteMessage(m));
-
         return `
           <tr class="hover:bg-slate-50/80 transition">
             <td class="py-3.5 px-4">
@@ -1643,7 +1636,7 @@
             </td>
             <td class="py-3.5 px-4 font-mono text-xs text-slate-700">${m.wa}</td>
             <td class="py-3.5 px-4">
-              <span class="px-2.5 py-1 rounded-lg bg-indigo-50 border border-indigo-200 font-mono font-extrabold text-indigo-700 text-xs">${m.pin}</span>
+              <span class="px-2.5 py-1 rounded-lg bg-indigo-50 border border-indigo-200 font-mono font-extrabold text-indigo-700 text-xs">${m.serverManaged ? 'Key sekali pakai' : 'Belum diterbitkan'}</span>
             </td>
             <td class="py-3.5 px-4">
               <div class="font-semibold text-slate-800 text-xs">${formatDateID(m.expiryDate)}</div>
@@ -1654,7 +1647,7 @@
             <td class="py-3.5 px-4">${statusBadge}</td>
             <td class="py-3.5 px-4 text-right">
               <div class="inline-flex flex-wrap justify-end gap-1.5">
-                <a href="${waDirectHref}" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1 shadow-xs" title="Kirim Link & PIN ke WA Member">
+                <button onclick="sendMemberInvite('${m.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1 shadow-xs" title="Buat dan kirim undangan sekali pakai ke WA Member">
                   <i class="fa-brands fa-whatsapp"></i> Kirim WA
                 </a>
                 <button onclick="copyMemberLink('${m.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold" title="Salin Link">
@@ -1673,31 +1666,87 @@
       }).join('');
     }
 
-    function copyMemberLink(id) {
-      const m = getMembersList().find(item => item.id === id);
-      if (!m) return;
-      const link = generateMemberShareLink(m);
-      const temp = document.createElement('textarea');
-      temp.value = link;
-      document.body.appendChild(temp);
-      temp.select();
-      document.execCommand('copy');
-      document.body.removeChild(temp);
-      showToast('Link aplikasi member berhasil disalin!', 'success');
+    async function issueMemberInvite(member, delivery, popup = null) {
+      const result = await accessApi('/api/owner/invites', {
+        id: member.id,
+        ownerName: member.ownerName,
+        storeName: member.storeName || '',
+        whatsapp: member.wa || '',
+        expiryDate: member.expiryDate
+      }, true);
+      member.pin = '';
+      member.status = 'active';
+      member.serverManaged = true;
+      if (member.id === draftMemberId) persistDraftMemberToDatabase(member);
+      else upsertMemberRecord(member);
+      const inviteUrl = `${getOwnerEffectiveBaseUrl()}?mode=member&member=${encodeURIComponent(member.id)}&invite=${encodeURIComponent(result.token)}&api=${encodeURIComponent(result.apiUrl)}`;
+      const message = buildMemberInviteMessage(member, inviteUrl, result.activationCode);
+
+      if (delivery === 'copy') {
+        await navigator.clipboard.writeText(`${message}`);
+        showToast('Link sekali pakai disalin. Key aktivasi: ' + result.activationCode, 'success');
+      } else {
+        const phone62 = normalizeWaPhone(member.wa);
+        if (phone62.length < 9) throw new Error('Nomor WhatsApp tidak valid.');
+        const waUrl = buildWhatsAppWebUrl(phone62, message);
+        if (popup) popup.location.href = waUrl;
+        else window.location.href = waUrl;
+        showToast('Undangan sekali pakai dibuat dan siap dikirim.', 'success');
+      }
     }
 
-    function toggleMemberStatus(id) {
+    function sendMemberInvite(id) {
+      const member = getMembersList().find(item => item.id === id);
+      if (!member) return;
+      const popup = window.open('about:blank', '_blank');
+      issueMemberInvite(member, 'whatsapp', popup).catch(error => {
+        if (popup) popup.close();
+        showToast('Undangan gagal dibuat: ' + error.message, 'error');
+      });
+    }
+
+    async function copyMemberLink(id) {
+      const member = getMembersList().find(item => item.id === id);
+      if (!member) return;
+      try {
+        await issueMemberInvite(member, 'copy');
+      } catch (error) {
+        showToast('Link gagal dibuat: ' + error.message, 'error');
+      }
+    }
+
+    async function toggleMemberStatus(id) {
       const list = getMembersList();
       const idx = list.findIndex(m => m.id === id);
       if (idx === -1) return;
-      list[idx].status = list[idx].status === 'active' ? 'suspended' : 'active';
+      const newStatus = list[idx].status === 'active' ? 'suspended' : 'active';
+      if (list[idx].serverManaged) {
+        try {
+          await accessApi('/api/owner/status', { id, status: newStatus }, true);
+        } catch (error) {
+          showToast('Status server gagal diperbarui: ' + error.message, 'error');
+          return;
+        }
+      }
+      list[idx].status = newStatus;
       saveMembersList(list);
       renderOwnerMemberTable();
-      showToast(`Status member diperbarui menjadi ${list[idx].status.toUpperCase()}.`, 'info');
+      showToast(newStatus === 'active'
+        ? 'Status aktif. Buat undangan baru untuk mengaktifkan perangkat lagi.'
+        : 'Akses server member telah dicabut.', 'info');
     }
 
     function deleteMember(id) {
-      customConfirm('Hapus Member?', 'Data lisensi member ini akan dihapus dari daftar Owner.', () => {
+      customConfirm('Hapus Member?', 'Data lisensi member ini akan dihapus dari daftar Owner dan akses server dicabut.', async () => {
+        const member = getMembersList().find(m => m.id === id);
+        if (member && member.serverManaged) {
+          try {
+            await accessApi('/api/owner/status', { id, status: 'suspended' }, true);
+          } catch (error) {
+            showToast('Akses server tidak berhasil dicabut: ' + error.message, 'error');
+            return;
+          }
+        }
         const list = getMembersList().filter(m => m.id !== id);
         saveMembersList(list);
         renderOwnerMemberTable();
@@ -1816,6 +1865,26 @@
       hideAllMainViews();
       currentMemberContext = memberCtx;
       initMemberStoreData();
+      if (memberSessionCheckTimer) clearInterval(memberSessionCheckTimer);
+      if (memberCtx.sessionToken && memberCtx.deviceId) {
+        memberSessionCheckTimer = setInterval(async () => {
+          try {
+            await accessApi('/api/session', {
+              sessionToken: memberCtx.sessionToken,
+              deviceId: memberCtx.deviceId
+            });
+          } catch (error) {
+            clearInterval(memberSessionCheckTimer);
+            memberSessionCheckTimer = null;
+            localStorage.removeItem(STORAGE_KEYS.ACTIVE_MEMBER_SESSION);
+            hideAllMainViews();
+            const portal = document.getElementById('portalView');
+            portal.classList.remove('hidden');
+            portal.classList.add('flex');
+            showToast('Akses perangkat ini sudah dicabut atau kedaluwarsa.', 'error');
+          }
+        }, 60000);
+      }
 
       const app = document.getElementById('memberApp');
       app.classList.remove('hidden');

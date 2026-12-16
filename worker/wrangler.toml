@@ -1,0 +1,11 @@
+name = "pos-kasir-access"
+main = "src/index.js"
+compatibility_date = "2026-12-16"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pos-kasir-access"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[vars]
+ALLOWED_ORIGIN = "https://nugrohoinu660-cmd.github.io"
